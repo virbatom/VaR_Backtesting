@@ -1,0 +1,617 @@
+---
+title: "Backtesting Value at Risk using the Dynamic Quantile Test: A Comparison of GARCH and EGARCH Models During the Crisis"
+author: "Tomáš Virba"
+output: 
+  html_document:
+    theme: flatly
+    highlight: tango
+---
+
+```{r setup, include=FALSE}
+# Global settings for knitr
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 10, fig.height = 7, fig.align = "center")
+```
+
+
+# Empirical Part
+
+## Loading Libraries and Functions
+```{r libraries}
+options(scipen = 999)
+library(car)
+library(quantmod)
+library(rugarch)
+library(PerformanceAnalytics)
+library(knitr)
+library(tseries)
+library(moments)
+
+# Helper function to download data (returns Prices and Returns)
+get_data_pair <- function(ticker, start, end) {
+  tryCatch({
+    data <- getSymbols(ticker, src = "yahoo", from = start, to = end, auto.assign = FALSE)
+    prices <- Cl(data) 
+    returns <- diff(log(prices))
+    return(list(Prices = prices, Returns = na.omit(returns)))
+  }, error = function(e) { return(NULL) })
+}
+
+# Robust DQ Test (according to Blasques, Chap. 9 - Backtesting)
+dq_test_robust <- function(realized, var_forecast, alpha = 0.05, lags = 4) {
+  realized <- as.numeric(realized)
+  var_forecast <- as.numeric(var_forecast)
+  hits <- ifelse(realized < var_forecast, 1 - alpha, -alpha)
+  n <- length(hits)
+  if(n <= lags + 2) return(list(Statistic = NA, P_Value = NA))
+  
+  y <- hits[(lags + 1):n]
+  X <- matrix(0, nrow = n - lags, ncol = lags + 2)
+  X[, 1] <- 1 
+  for (i in 1:lags) X[, i + 1] <- hits[(lags - i + 1):(n - i)]
+  X[, lags + 2] <- var_forecast[(lags + 1):n]
+  
+  tryCatch({
+    beta_hat <- solve(t(X) %*% X) %*% t(X) %*% y
+    dq_stat <- (t(beta_hat) %*% t(X) %*% X %*% beta_hat) / (alpha * (1 - alpha))
+    p_val <- 1 - pchisq(as.numeric(dq_stat), df = lags + 2)
+    return(list(Statistic = as.numeric(dq_stat), P_Value = p_val))
+  }, error = function(e) return(list(Statistic = NA, P_Value = NA)))
+}
+```
+
+
+
+
+
+
+
+
+
+
+
+## Data Preparation and Exploratory Analysis
+```{r data_load1, results='asis'}
+tickers <- c("AAPL", "JPM", "AMD", "XOM")
+start_date <- "2010-01-04"
+end_date   <- "2023-01-01"
+split_date <- "2020-02-10" # Split date
+
+data_store <- list()
+price_store <- list()
+eda_results <- data.frame(Ticker=character(), ADF_p=numeric(), ARCH_LM_p=numeric(), Kurtosis=numeric())
+
+for (ticker in tickers) {
+  raw <- get_data_pair(ticker, start_date, end_date)
+  if(!is.null(raw)) {
+    data_store[[ticker]] <- raw$Returns
+    price_store[[ticker]] <- raw$Prices
+    
+    # Tests (ADF, ARCH, Kurtosis)
+    ret <- raw$Returns
+    adf <- adf.test(ret)
+    arch <- Box.test(ret^2, lag=12, type="Ljung-Box")
+    kurt <- kurtosis(ret)
+    
+    eda_results <- rbind(eda_results, data.frame(Ticker=ticker, ADF_p=adf$p.value, ARCH_LM_p=arch$p.value, Kurtosis=kurt))
+  }
+}
+
+kable(eda_results, caption = "Statistical Properties of Returns", digits = 4)
+```
+
+
+
+## ARCH Effect (Autocorrelation of Squares)
+```{r data_load2, results='asis'}
+par(mfrow=c(2,4))
+
+# Plot ACF of Returns for ALL tickers
+for (ticker in tickers) {
+  ret <- data_store[[ticker]] 
+  
+  if (!is.null(ret)) {
+    acf(ret, main = paste("ACF returns:", ticker))
+  }
+}
+
+# Plot ACF of Squares (ARCH effect) for ALL tickers
+for (ticker in tickers) {
+  ret <- data_store[[ticker]]
+  
+  if (!is.null(ret)) {
+    acf(ret^2, main = paste("ACF returns squared (ARCH):", ticker))
+  }
+}
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## Model Estimation and Prediction
+```{r estimation, cache=TRUE}
+results_store <- list()
+fits_store <- list()
+final_metrics <- data.frame()
+
+for (ticker in names(data_store)) {
+  returns <- data_store[[ticker]]
+  n_start <- length(returns[paste0("/", split_date)])
+  if(n_start >= length(returns)) next
+  
+  # Model specifications
+  spec_garch <- ugarchspec(variance.model = list(model = "sGARCH", garchOrder = c(1, 1)),
+                           mean.model = list(armaOrder = c(0, 0), include.mean = TRUE),
+                           distribution.model = "std")
+  spec_egarch <- ugarchspec(variance.model = list(model = "eGARCH", garchOrder = c(1, 1)),
+                            mean.model = list(armaOrder = c(0, 0), include.mean = TRUE),
+                            distribution.model = "std")
+  
+  # Rolling estimation
+  roll_garch <- ugarchroll(spec_garch, data = returns, n.start = n_start, refit.every = 10, 
+                           refit.window = "moving", solver = "hybrid")
+  roll_egarch <- ugarchroll(spec_egarch, data = returns, n.start = n_start, refit.every = 10, 
+                            refit.window = "moving", solver = "hybrid")
+  
+  # Fit full model for NIC and AIC
+  fits_store[[ticker]] <- list(garch = ugarchfit(spec_garch, data = returns),
+                               egarch = ugarchfit(spec_egarch, data = returns))
+  
+  # Storage and Backtesting
+  for(mod in c("garch", "egarch")) {
+    r_obj <- if(mod=="garch") roll_garch else roll_egarch
+    df <- as.data.frame(r_obj)
+    
+    # Manual calculation of VaR and ES
+    realized <- df$Realized
+    mu <- df$Mu
+    sig <- df$Sigma
+    # Shape parameter
+    shp <- if("Shape" %in% names(df)) df$Shape else rep(mean(df$Shape, na.rm=TRUE), nrow(df))
+    
+    alpha <- 0.05
+    
+    # Quantile for Student-t distribution
+    q <- qdist("std", p = alpha, shape = shp)
+    
+    # VaR and ES calculation
+    var_f <- mu + sig * q
+    
+    pdf_q <- ddist("std", y = q, shape = shp)
+    es_std_term <- ((shp + q^2) / (shp - 1)) * (pdf_q / alpha)
+    es_f <- mu - sig * es_std_term
+    
+    # Save data
+    if(is.null(results_store[[ticker]])) results_store[[ticker]] <- list()
+    results_store[[ticker]][[mod]] <- list(Realized=realized, VaR=var_f, ES=es_f, 
+                                           Dates=as.Date(rownames(df)), Sigma=sig)
+    
+    # DQ Test and AIC
+    dq <- dq_test_robust(realized, var_f)
+    fit_obj <- if(mod=="garch") fits_store[[ticker]]$garch else fits_store[[ticker]]$egarch
+    aic_val <- infocriteria(fit_obj)[1] 
+    
+    n_breach_var <- sum(realized < var_f)
+    n_breach_es <- sum(realized < es_f)
+
+    vol_proxy <- abs(realized)
+    
+    # 1. MSE (Mean Squared Error)
+    mse_val <- mean((sig - vol_proxy)^2, na.rm = TRUE)
+    
+    # 2. RMSE (Root Mean Squared Error)
+    rmse_val <- sqrt(mse_val)
+    
+    # 3. MAPE (Mean Absolute Percentage Error)
+    mape_val <- mean(abs((sig - vol_proxy) / (vol_proxy + 1e-8)), na.rm = TRUE) * 100
+    
+    # Update final_metrics
+    final_metrics <- rbind(final_metrics, data.frame(
+      Ticker = ticker, 
+      Model = mod, 
+      AIC = round(aic_val, 4), 
+      DQ_Pval = round(dq$P_Value, 4), 
+      Avg_VaR = mean(var_f), 
+      Avg_ES = mean(es_f),
+      VaR_Breaches = n_breach_var,
+      ES_Breaches = n_breach_es,
+      MSE = round(mse_val, 6),   
+      RMSE = round(rmse_val, 6), 
+      MAPE = round(mape_val, 2)  
+    ))
+  }
+}
+```
+
+
+
+# Visualization of Results
+
+## Price and Returns Evolution
+```{r viz_price_returns, fig.height=12, fig.width=10}
+par(mfrow = c(4, 2), mar = c(2, 4, 2, 1)) 
+
+for(ticker in tickers) {
+  if(!is.null(price_store[[ticker]])) {
+    # 1. PRICE Plot (LEFT)
+    prices_plot <- as.zoo(price_store[[ticker]])
+    plot(prices_plot, main = paste(ticker, "- Price"), col = "blue", ylab = "Price", xlab = "")
+    grid()
+    abline(v = as.Date(split_date), col = "red", lwd = 2)
+    
+    # 2. RETURNS Plot (RIGHT)
+    returns_plot <- as.zoo(data_store[[ticker]])
+    plot(returns_plot, main = paste(ticker, "- Returns"), col = "blue", ylab = "Return", xlab = "")
+    grid()
+    abline(v = as.Date(split_date), col = "red", lwd = 2)
+  }
+}
+par(mfrow = c(1, 1))
+```
+
+
+
+
+
+
+
+
+
+## Distribution of Returns
+```{r viz_dist1, fig.height=8}
+stats_table <- data.frame()
+
+par(mfrow = c(2, 2))
+
+for(ticker in tickers) {
+  if(!is.null(data_store[[ticker]])) {
+    # Remove NA
+    ret <- na.omit(data_store[[ticker]]) 
+    
+    # Descriptive statistics
+    mean_val <- mean(ret)
+    sd_val   <- sd(ret)
+    skew_val <- skewness(ret)
+    kurt_val <- kurtosis(ret)
+    
+    d_max <- max(density(ret)$y)
+    
+    hist(ret, prob=TRUE, breaks=50, 
+         main=paste(ticker, "Distribution"), 
+         col="lightgray", xlab="Returns",
+         ylim=c(0, d_max * 1.3))
+    
+    lines(density(ret), col="blue", lwd=1)
+    curve(dnorm(x, mean=mean_val, sd=sd_val), add=TRUE, col="red", lwd=1, lty=2)
+    
+    legend("topright", legend=c("Actual", "Normal"), 
+           col=c("blue", "red"), lty=c(1,2), cex=0.7, bty="n")
+    
+    stats_text <- c(
+      paste("Mean:", round(mean_val, 5)),
+      paste("SD:  ", round(sd_val, 5)),
+      paste("Skew:", round(skew_val, 2)),
+      paste("Kurt:", round(kurt_val, 2))
+    )
+    
+    legend("topleft", legend=stats_text, bty="n", cex=0.7, text.font=1)
+    
+    stats_table <- rbind(stats_table, data.frame(
+      Ticker = ticker,
+      Mean = mean_val,
+      SD = sd_val,
+      Skewness = skew_val,
+      Kurtosis = kurt_val
+    ))
+  }
+}
+
+par(mfrow = c(1, 1))
+
+print(stats_table)
+```
+
+## Distribution of Returns (Post-2020)
+```{r viz_dist2, fig.height=8}
+if(!exists("split_date")) split_date <- "2020-02-10" 
+
+stats_table_post2020 <- data.frame()
+
+par(mfrow = c(2, 2))
+
+for(ticker in tickers) {
+  if(!is.null(data_store[[ticker]])) {
+    full_ret <- data_store[[ticker]]
+    ret <- full_ret[paste0(split_date, "/")]
+    
+    if(length(ret) > 0) {
+      ret <- na.omit(ret)
+      
+      mean_val <- mean(ret)
+      sd_val   <- sd(ret)
+      skew_val <- skewness(ret)
+      kurt_val <- kurtosis(ret)
+      
+      d_max <- max(density(ret)$y)
+      
+      hist(ret, prob=TRUE, breaks=50, 
+           main=paste(ticker, "Dist. (Post-2020)"), 
+           col="lightgray", xlab="Returns",
+           ylim=c(0, d_max * 1.35)) 
+      
+      lines(density(ret), col="blue", lwd=1)
+      curve(dnorm(x, mean=mean_val, sd=sd_val), 
+            add=TRUE, col="red", lwd=1, lty=2)
+      
+      legend("topright", legend=c("Actual", "Normal"), 
+             col=c("blue", "red"), lty=c(1,2), cex=0.7, bty="n")
+      
+      stats_text <- c(
+        paste("Mean:", round(mean_val, 5)),
+        paste("SD:  ", round(sd_val, 5)),
+        paste("Skew:", round(skew_val, 2)),
+        paste("Kurt:", round(kurt_val, 2))
+      )
+      
+      legend("topleft", legend=stats_text, bty="n", cex=0.7, text.font=1)
+      
+      stats_table_post2020 <- rbind(stats_table_post2020, data.frame(
+        Ticker = ticker,
+        Mean = mean_val,
+        SD = sd_val,
+        Skewness = skew_val,
+        Kurtosis = kurt_val
+      ))
+    }
+  }
+}
+
+par(mfrow = c(1, 1))
+
+print(stats_table_post2020)
+```
+
+
+
+## Volatility Comparison (GARCH vs EGARCH)
+```{r plot_vol, fig.height=8}
+par(mfrow = c(2, 2))
+for(ticker in tickers) {
+  r_g <- results_store[[ticker]]$garch
+  r_e <- results_store[[ticker]]$egarch
+  
+  # Use dates from stored list for correct X axis
+  dates <- r_g$Dates
+  
+  rng <- range(c(r_g$Sigma, r_e$Sigma))
+  plot(dates, r_g$Sigma, type="l", main=paste(ticker, "Volatility"), 
+       ylim=rng, ylab="Sigma", xlab="Time", col="black")
+  
+  lines(dates, r_e$Sigma, col="orange")
+  
+  legend("topleft", legend=c("GARCH", "EGARCH"), col=c("black", "orange"), lty=1, 
+         cex=0.8, bty="n")
+}
+par(mfrow = c(1, 1))
+```
+
+
+## VaR and ES Prediction (EGARCH and GARCH Model)
+```{r viz_risk1, fig.height=8, fig.width=10}
+par(mfrow = c(2, 2))
+
+for(ticker in tickers) {
+  res_garch  <- results_store[[ticker]]$garch
+  res_egarch <- results_store[[ticker]]$egarch
+
+  ret_data <- as.zoo(res_garch$Realized) 
+  
+  # VaR & ES
+  var_g <- as.zoo(res_garch$VaR)
+  es_g  <- as.zoo(res_garch$ES)
+  var_e <- as.zoo(res_egarch$VaR)
+  es_e  <- as.zoo(res_egarch$ES)
+  
+  sig_g <- as.zoo(res_garch$Sigma)
+  sig_e <- as.zoo(res_egarch$Sigma)
+
+  y_min <- min(ret_data, var_g, es_g, var_e, es_e, sig_g, sig_e, na.rm = TRUE)
+  y_max <- max(ret_data, var_g, es_g, var_e, es_e, sig_g, sig_e, na.rm = TRUE)
+  
+  plot(ret_data, 
+       main = paste(ticker, "- VaR, ES & Volatility"), 
+       col = "grey", 
+       ylim = c(y_min, y_max), 
+       lwd = 1,
+       ylab = "Value",
+       xlab = "Time")
+  
+  # Lines (VaR / ES)
+  lines(var_g, col = "red", lwd = 1.5)        
+  lines(es_g, col = "blue", lwd = 1.5, lty = 2) 
+  
+  lines(var_e, col = "orange", lwd = 1.5)           
+  lines(es_e, col = "darkgreen", lwd = 1.5, lty = 2) 
+  
+  lines(sig_g, col = "black", lwd = 2)   
+  lines(sig_e, col = "purple", lwd = 2)  
+
+  legend("bottomleft", 
+         legend = c("Returns", 
+                    "GARCH VaR", "GARCH ES", "GARCH Sigma",
+                    "EGARCH VaR", "EGARCH ES", "EGARCH Sigma"), 
+         col = c("grey", 
+                 "red", "blue", "black",
+                 "orange", "darkgreen", "purple"), 
+         lty = c(1, 1, 2, 1, 1, 2, 1), 
+         lwd = c(1, 1.5, 1.5, 2, 1.5, 1.5, 2), 
+         cex = 0.5, bty = "n", ncol = 2)
+}
+
+par(mfrow = c(1, 1))
+```
+
+
+
+
+## News Impact Curves (NIC)
+```{r viz_nic, fig.height=8}
+par(mfrow = c(2, 2))
+for(ticker in names(fits_store)) {
+  fit <- fits_store[[ticker]]$egarch
+  ni <- newsimpact(fit)
+  plot(ni$zx, ni$zy, type="l", col="red", lwd=2, 
+       main=paste(ticker, "NIC (EGARCH)"), ylab="Volatility", xlab="Shock (News)")
+  grid()
+  abline(v=0, lty=2, col="grey")
+}
+par(mfrow = c(1, 1))
+
+par(mfrow = c(2, 2))
+for(ticker in names(fits_store)) {
+  fit <- fits_store[[ticker]]$garch
+  ni <- newsimpact(fit)
+  plot(ni$zx, ni$zy, type="l", col="red", lwd=2, 
+       main=paste(ticker, "NIC (GARCH)"), ylab="Volatility", xlab="Shock (News)")
+  grid()
+  abline(v=0, lty=2, col="grey")
+}
+par(mfrow = c(1, 1))
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## QQ-Plots
+```{r plot_qq, fig.height=8}
+par(mfrow = c(2, 2))
+
+for(ticker in tickers) {
+  res <- results_store[[ticker]]$egarch
+  std_resid <- as.numeric(res$Realized / res$Sigma)
+  
+  shape_param <- 5 
+  if(exists("fits_store")) {
+     shape_param <- coef(fits_store[[ticker]]$egarch)["shape"]
+  }
+
+  car::qqPlot(std_resid,
+              distribution = "t",
+              df = shape_param,
+              envelope = 0.95,
+              main = paste(ticker, "QQ Plot EGARCH"),
+              xlab = paste("Theoretical (Student-t, df=", round(shape_param,1), ")", sep=""),
+              ylab = "Sample",
+              col.lines = "red",
+              id = FALSE,
+              cex = 0.5)
+}
+
+par(mfrow = c(2, 2))
+
+for(ticker in tickers) {
+  res <- results_store[[ticker]]$garch
+  std_resid <- as.numeric(res$Realized / res$Sigma)
+  
+  shape_param <- 5 
+  if(exists("fits_store")) {
+     shape_param <- coef(fits_store[[ticker]]$garch)["shape"]
+  }
+
+  car::qqPlot(std_resid,
+              distribution = "t",
+              df = shape_param,
+              envelope = 0.95,
+              main = paste(ticker, "QQ Plot GARCH"),
+              xlab = paste("Theoretical (Student-t, df=", round(shape_param,1), ")", sep=""),
+              ylab = "Sample",
+              col.lines = "red",
+              id = FALSE,
+              cex = 0.5)
+}
+```
+
+
+
+
+
+
+
+# Sign Bias Test (Asymmetry test on GARCH model)
+```{r bias, fig.height=8}
+sign_bias_results <- data.frame()
+
+for(ticker in tickers) {
+  fit <- fits_store[[ticker]]$garch
+  sb <- signbias(fit)
+  pval <- sb$prob[rownames(sb) == "Joint Effect"]
+  
+  sign_bias_results <- rbind(sign_bias_results, 
+                             data.frame(Ticker = ticker, 
+                                        Joint_Sign_Bias_P_Value = round(pval, 4),
+                                        Conclusion = ifelse(pval < 0.05, "Asymmetry Present -> Use EGARCH", "Symmetry -> GARCH OK")))
+}
+kable(sign_bias_results, caption = "Engle & Ng Sign Bias Test")
+```
+
+
+
+
+
+# Difference in Estimated Volatility (EGARCH minus GARCH)
+```{r roz_vol, fig.height=8}
+par(mfrow = c(2, 2))
+for(ticker in tickers) {
+  r_g <- results_store[[ticker]]$garch
+  r_e <- results_store[[ticker]]$egarch
+  dates <- r_g$Dates
+  
+  diff_vol <- r_e$Sigma - r_g$Sigma
+  
+  plot(dates, diff_vol, type="h", col=ifelse(diff_vol>0, "red", "green"),
+       main=paste(ticker, "Diff: EGARCH - GARCH Sigma"), 
+       ylab="Difference", xlab="")
+  grid()
+  legend("topleft", legend=c("EGARCH > GARCH", "GARCH > EGARCH"), 
+         fill=c("red", "green"), bty="n", cex=0.7)
+}
+par(mfrow = c(1, 1))
+```
+
+
+
+# Conclusion
+```{r results_table, results='asis'}
+kable(final_metrics, caption = "Model Validation Results: AIC and DQ Test", digits=4)
+```
